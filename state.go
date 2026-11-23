@@ -24,8 +24,34 @@ type State struct {
 	IDs  map[string]string `json:"ids"`  // путь -> id маркера (защита от отключённого/подменённого диска)
 	Base map[string]Base   `json:"base"` // ключ файла -> согласованная версия
 	Vols map[string]string `json:"vols"` // путь -> серийный номер тома (Windows)
+	// BK — режим backup: резервный путь -> («источник|ключ» -> что копировали в последний раз).
+	BK map[string]map[string]Sig `json:"bk,omitempty"`
 
 	dirty bool
+}
+
+// Sig — размер и время изменения исходного файла на момент последнего копирования в резерв.
+type Sig struct {
+	S int64 `json:"s"`
+	M int64 `json:"m"`
+}
+
+func (s *State) setSig(target, key string, g Sig) {
+	if s.BK == nil {
+		s.BK = map[string]map[string]Sig{}
+	}
+	if s.BK[target] == nil {
+		s.BK[target] = map[string]Sig{}
+	}
+	s.BK[target][key] = g
+	s.dirty = true
+}
+
+func (s *State) delSig(target, key string) {
+	if m := s.BK[target]; m != nil {
+		delete(m, key)
+		s.dirty = true
+	}
 }
 
 func (s *State) setID(k, v string)        { s.IDs[k] = v; s.dirty = true }

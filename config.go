@@ -26,17 +26,18 @@ var defaultIgnore = []string{
 }
 
 type Endpoint struct {
-	Raw  string // как записано в конфиге
-	Dir  string // папка (для файла — родительская) в нотации файловой системы пути
-	Mask string // маска файлов, если путь вида C:\Docs\*.pdf
-	File string // имя файла, если правило в файловом режиме
-	Conn string // имя SSH/SFTP-подключения ("" — локальный диск)
-	FS   FileFS // файловая система пути (подставляется движком перед проходом)
+	Raw    string // как записано в конфиге
+	Dir    string // папка (для файла — родительская) в нотации файловой системы пути
+	Mask   string // маска файлов, если путь вида C:\Docs\*.pdf
+	File   string // имя файла, если правило в файловом режиме
+	Conn   string // имя SSH/SFTP-подключения ("" — локальный диск)
+	IsFile bool   // источник резерва — отдельный файл
+	FS     FileFS // файловая система пути (подставляется движком перед проходом)
 }
 
 // parse разбирает строку пути: локальный путь Windows или sftp://подключение/путь.
 func (e *Endpoint) parse() {
-	e.Mask, e.File, e.Conn = "", "", ""
+	e.Mask, e.File, e.Conn, e.IsFile = "", "", "", false
 	if len(e.Raw) >= 7 && strings.EqualFold(e.Raw[:7], "sftp://") {
 		name, p, _ := strings.Cut(e.Raw[7:], "/")
 		e.Conn = name
@@ -65,6 +66,7 @@ func statEP(e *Endpoint) (fs.FileInfo, error) {
 }
 
 func (e *Endpoint) splitFile() {
+	e.IsFile = true
 	if e.Conn != "" {
 		e.File, e.Dir = path.Base(e.Dir), path.Dir(e.Dir)
 		return
@@ -98,6 +100,14 @@ type Rule struct {
 	TempMode     string       // prefix | work ("" — из [Settings])
 	DirectKB     int          // файлы не больше этого размера пишутся сразу, без временного файла (-1 — из [Settings])
 	workDir      string
+	Source       map[int]bool  // режим backup: пути-источники (остальные — резервные папки)
+	KeepMax      int           // режим backup: сколько версий хранить (0 — без ограничения)
+	KeepAge      time.Duration // режим backup: версии старше удаляются (0 — без ограничения)
+	Retention    string        // or | and — как сочетать ограничения по количеству и возрасту
+	Archive      string        // none | zip — сжимать прежние версии
+	ArchiveAfter time.Duration // сжимать версии старше этого возраста (0 — сразу)
+	Deleted      string        // keep | version — что делать с резервной копией удалённого источника
+	SubDirs      string        // auto | always | never — отдельная подпапка в резерве для каждого источника
 	attrWarned   atomic.Bool
 	caseMode     string // fold | exact | mapped (см. casemap.go)
 	Desc         string // аннотация (ключ description)
@@ -131,6 +141,7 @@ func newRule(name string) *Rule {
 		TrashDays: 30, Scan: 60, Recursive: true, MaxDeletePct: 50,
 		DeleteExtra: true, Enabled: true, Marker: true, Watch: true, Debounce: 1500,
 		NoMarker: map[int]bool{}, Remote: map[int]bool{}, Cloud: map[int]bool{}, MtimeTol: 2, DirectKB: -1,
+		Source: map[int]bool{}, Retention: "or", Archive: "none", Deleted: "keep", SubDirs: "auto",
 	}
 }
 
@@ -154,8 +165,8 @@ func (r *Rule) setOption(k, v string, cfg *Config) {
 	switch k {
 	case "mode":
 		v = strings.ToLower(v)
-		if v != "twoway" && v != "oneway" {
-			r.fail("mode=%q: допустимо twoway или oneway", v)
+		if v != "twoway" && v != "oneway" && v != "backup" {
+			r.fail("mode=%q: допустимо twoway, oneway или backup", v)
 			return
 		}
 		r.Mode = v
@@ -193,7 +204,53 @@ func (r *Rule) setOption(k, v string, cfg *Config) {
 		case "watch":
 			r.Watch = b
 		}
-	case "nomarker", "remote", "cloud":
+	case "keepmax":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 1000000 {
+			r.fail("keepmax=%q: нужно число версий >= 0 (0 — без ограничения)", v)
+			return
+		}
+		r.KeepMax = n
+	case "keepage", "archiveafter":
+		d, err := parseAge(v)
+		if err != nil {
+			r.fail("%s=%q: %v", k, v, err)
+			return
+		}
+		if k == "keepage" {
+			r.KeepAge = d
+		} else {
+			r.ArchiveAfter = d
+		}
+	case "retention":
+		v = strings.ToLower(v)
+		if v != "or" && v != "and" {
+			r.fail("retention=%q: допустимо or или and", v)
+			return
+		}
+		r.Retention = v
+	case "archive":
+		v = strings.ToLower(v)
+		if v != "none" && v != "zip" {
+			r.fail("archive=%q: допустимо none или zip", v)
+			return
+		}
+		r.Archive = v
+	case "deleted":
+		v = strings.ToLower(v)
+		if v != "keep" && v != "version" {
+			r.fail("deleted=%q: допустимо keep или version", v)
+			return
+		}
+		r.Deleted = v
+	case "sourcesubdirs":
+		v = strings.ToLower(v)
+		if v != "auto" && v != "always" && v != "never" {
+			r.fail("sourcesubdirs=%q: допустимо auto, always или never", v)
+			return
+		}
+		r.SubDirs = v
+	case "nomarker", "remote", "cloud", "source":
 		set := map[int]bool{}
 		for _, p := range strings.FieldsFunc(v, func(c rune) bool { return c == ',' || c == ';' || c == ' ' }) {
 			n, err := strconv.Atoi(p)
@@ -210,6 +267,8 @@ func (r *Rule) setOption(k, v string, cfg *Config) {
 			r.Remote = set
 		case "cloud":
 			r.Cloud = set
+		case "source":
+			r.Source = set
 		}
 	case "mtimetol":
 		n, err := strconv.Atoi(v)
@@ -380,6 +439,9 @@ func ParseConfigText(text string) (*Config, error) {
 	}
 	cfg.applyDefaults()
 	for _, r := range cfg.Rules {
+		if r.Mode == "backup" && len(r.Source) == 0 {
+			r.Source[0] = true
+		}
 		if !r.ScanSet {
 			// Облако и сетевые диски не присылают событий о чужих изменениях, а сканирование по сети дорогое.
 			switch {
@@ -399,6 +461,10 @@ func ParseConfigText(text string) (*Config, error) {
 
 // prepare определяет по диску: папки / маски / отдельные файлы. Вызывается перед каждым проходом.
 func (r *Rule) prepare() {
+	if r.Mode == "backup" {
+		r.prepareBackup()
+		return
+	}
 	var masks []string
 	for _, e := range r.Endpoints {
 		e.parse()
@@ -506,6 +572,16 @@ func (c *Config) Validate() {
 		seen[key] = true
 		if len(r.Endpoints) < 2 {
 			r.fail("нужно минимум 2 пути")
+		}
+		if r.Mode == "backup" {
+			if len(r.Endpoints) >= 2 && len(r.Source) >= len(r.Endpoints) {
+				r.fail("в режиме backup нужен хотя бы один резервный путь: не все пути могут быть источниками")
+			}
+			for i := range r.Source {
+				if i >= len(r.Endpoints) {
+					r.fail("source: пути №%d нет в правиле", i+1)
+				}
+			}
 		}
 		if r.Mode == "oneway" && r.Master >= len(r.Endpoints) {
 			r.fail("master=%d, но путей только %d", r.Master+1, len(r.Endpoints))
@@ -670,7 +746,71 @@ func (r *Rule) checkWorkPlaces(c *Config) {
 	}
 }
 
-func (r *Rule) useMarker(i int) bool { return r.Marker && !r.NoMarker[i] }
+func (r *Rule) useMarker(i int) bool {
+	if r.Mode == "backup" && r.Source[i] {
+		return false // источник резерва никогда не изменяется
+	}
+	return r.Marker && !r.NoMarker[i]
+}
+
+func (r *Rule) isSource(i int) bool { return r.Mode == "backup" && r.Source[i] }
+
+// prepareBackup разбирает пути режима backup: источники — папки, файлы или маски, резервные пути — всегда папки.
+func (r *Rule) prepareBackup() {
+	r.FileMode = false
+	r.Masks = r.Masks[:0]
+	for i, e := range r.Endpoints {
+		e.parse()
+		if !r.Source[i] || e.Mask != "" {
+			continue
+		}
+		if fi, err := statEP(e); err == nil && !fi.IsDir() {
+			e.splitFile()
+		}
+	}
+}
+
+// masksFor — маски файлов для пути: в режиме backup у каждого источника своя.
+func (r *Rule) masksFor(e *Endpoint) []string {
+	if r.Mode == "backup" {
+		if e.Mask != "" {
+			return []string{strings.ToLower(e.Mask)}
+		}
+		return nil
+	}
+	return r.Masks
+}
+
+var ageRe = regexp.MustCompile(`^(\d+)\s*(min|m|h|d|w|mo|mon|y)$`)
+
+// parseAge разбирает возраст: 90min (или 90m) — минуты, 12h — часы, 30d — дни, 2w — недели, 6mo — месяцы (30 дней), 1y — год.
+func parseAge(v string) (time.Duration, error) {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if v == "" || v == "0" {
+		return 0, nil
+	}
+	m := ageRe.FindStringSubmatch(v)
+	if m == nil {
+		return 0, fmt.Errorf("нужен возраст вида 90min, 12h, 30d, 2w, 6mo или 1y")
+	}
+	n, _ := strconv.Atoi(m[1])
+	var unit time.Duration
+	switch m[2] {
+	case "min", "m":
+		unit = time.Minute
+	case "h":
+		unit = time.Hour
+	case "d":
+		unit = 24 * time.Hour
+	case "w":
+		unit = 7 * 24 * time.Hour
+	case "mo", "mon":
+		unit = 30 * 24 * time.Hour
+	case "y":
+		unit = 365 * 24 * time.Hour
+	}
+	return time.Duration(n) * unit, nil
+}
 
 // sig — отпечаток настроек правила: по нему при перечитывании конфига
 // понимаем, какие правила изменились и требуют перезапуска.
@@ -679,6 +819,7 @@ func (r *Rule) sig() string {
 	fmt.Fprintf(&sb, "%s|%s|%d|%s|%t|%q|%d|%d|%t|%d|%t|%t|%t|%v|%d", r.Name, r.Mode, r.Master, r.Conflict,
 		r.Notify, r.Ignore, r.TrashDays, r.Scan, r.Recursive, r.MaxDeletePct, r.DeleteExtra,
 		r.Marker, r.Watch, r.NoMarker, r.Debounce)
+	fmt.Fprintf(&sb, "|%v|%d|%v|%s|%s|%v|%s|%s", r.Source, r.KeepMax, r.KeepAge, r.Retention, r.Archive, r.ArchiveAfter, r.Deleted, r.SubDirs)
 	fmt.Fprintf(&sb, "|%v|%v|%d|%d", r.Remote, r.Cloud, r.MtimeTol, r.Timeout)
 	fmt.Fprintf(&sb, "|%s|%s|%d|%s", r.TrashPlace, r.TempMode, r.DirectKB, r.workDir)
 	for _, e := range r.Endpoints {

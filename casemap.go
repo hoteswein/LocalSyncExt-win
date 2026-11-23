@@ -140,6 +140,29 @@ func (r *Rule) detectCaseMode() {
 			insens = true
 		}
 	}
+	if r.Mode == "backup" {
+		srcSens, tgtInsens := false, false
+		for i, e := range r.Endpoints {
+			if e.FS == nil {
+				continue
+			}
+			if r.Source[i] && e.FS.CaseSensitive() {
+				srcSens = true
+			}
+			if !r.Source[i] && !e.FS.CaseSensitive() {
+				tgtInsens = true
+			}
+		}
+		switch {
+		case srcSens && tgtInsens:
+			r.caseMode = "mapped"
+		case srcSens:
+			r.caseMode = "exact"
+		default:
+			r.caseMode = "fold"
+		}
+		return
+	}
 	switch {
 	case r.FileMode:
 		r.caseMode = "fold"
@@ -248,7 +271,7 @@ func (r *Rule) relFor(rt *ruleRT, i int, key, logRel string) string {
 			dir = d // папка на этом пути уже есть — используем её написание
 		}
 	}
-	if r.caseMode == "mapped" && !r.Endpoints[i].FS.CaseSensitive() && r.Mode != "backup" && rt != nil && rt.caseIdx != nil {
+	if r.caseMode == "mapped" && !r.Endpoints[i].FS.CaseSensitive() && !r.isSource(i) && rt != nil && rt.caseIdx != nil {
 		name = rt.caseIdx.physName(key)
 	}
 	return joinRel(dir, name)

@@ -76,14 +76,15 @@ type ruleRT struct {
 	conflicts  int64
 	failed     int64
 
-	paused      atomic.Bool
-	lastCleanup time.Time
-	lastSave    time.Time
-	notified    map[string]bool
-	st          *State
-	cache       []*epCache
-	pend        map[string]string // ключи для повторной проверки (файл ещё пишется / ошибка)
-	caseIdx     caseIndex         // группы имён, различающихся регистром (режим mapped)
+	paused        atomic.Bool
+	lastCleanup   time.Time
+	lastSave      time.Time
+	notified      map[string]bool
+	st            *State
+	cache         []*epCache
+	pend          map[string]string // ключи для повторной проверки (файл ещё пишется / ошибка)
+	caseIdx       caseIndex         // группы имён, различающихся регистром (режим mapped)
+	lastRetention time.Time
 }
 
 func newRT() *ruleRT {
@@ -481,8 +482,8 @@ func (en *Engine) WatchConfig(ctx context.Context, file string, load func(string
 
 func (en *Engine) startWatchers(ctx context.Context, r *Rule, emit func(ep int, rel string, overflow bool), bad *atomic.Bool) {
 	for i, e := range r.Endpoints {
-		if r.kind(i) != "local" {
-			continue // сетевые диски и облако событий не присылают — их проверяет периодическое сканирование
+		if r.kind(i) != "local" || (r.Mode == "backup" && !r.Source[i]) {
+			continue // сетевые диски и облако событий не присылают; в режиме backup следим только за источниками
 		}
 		go func(i int, dir string) {
 			attempts := 0
@@ -742,6 +743,9 @@ func (en *Engine) pass(r *Rule, rt *ruleRT, full bool, raws []rawEv, force bool)
 		rt.cache = nil
 		return 0, err
 	}
+	if r.Mode == "backup" {
+		return en.backupPass(r, rt, st, full, raws, started)
+	}
 	n := len(r.Endpoints)
 	var only map[string]string
 	if full || rt.cache == nil {
@@ -925,6 +929,9 @@ func (en *Engine) checkEndpoints(r *Rule, st *State) ([]bool, error) {
 			if known {
 				return nil, fmt.Errorf("%s недоступен (диск отключён или папка удалена) — синхронизация правила приостановлена, ничего не удалено", e.Dir)
 			}
+			if r.isSource(i) {
+				return nil, fmt.Errorf("источник %s не найден", e.Raw)
+			}
 			if en.dry {
 				continue
 			}
@@ -1079,7 +1086,7 @@ func scanGuarded(r *Rule, i int, e *Endpoint) (*epCache, error) {
 func scanEndpoint(r *Rule, ci int, e *Endpoint, prog *atomic.Int64) (*epCache, error) {
 	c := newCache()
 	physSeen := map[string]string{}
-	if r.FileMode {
+	if r.FileMode || e.IsFile {
 		fi, err := e.FS.Lstat(e.FS.Join(e.Dir, e.File))
 		if errors.Is(err, fs.ErrNotExist) {
 			return c, nil
@@ -1090,7 +1097,7 @@ func scanEndpoint(r *Rule, ci int, e *Endpoint, prog *atomic.Int64) (*epCache, e
 		if !fi.Mode().IsRegular() {
 			return nil, fmt.Errorf("%s — не обычный файл", e.File)
 		}
-		c.files[fileKey] = FInfo{Rel: e.File, Size: fi.Size(), MTime: fi.ModTime().UnixNano(), Attr: e.FS.AttrsOf(fi)}
+		c.files[r.fileKeyFor(e)] = FInfo{Rel: e.File, Size: fi.Size(), MTime: fi.ModTime().UnixNano(), Attr: e.FS.AttrsOf(fi)}
 		return c, nil
 	}
 	root := e.Dir
@@ -1128,7 +1135,7 @@ func scanEndpoint(r *Rule, ci int, e *Endpoint, prog *atomic.Int64) (*epCache, e
 		if ignored(r, name) || !d.Type().IsRegular() {
 			return nil
 		}
-		if len(r.Masks) > 0 && !matchAny(r.Masks, strings.ToLower(name)) {
+		if ms := r.masksFor(e); len(ms) > 0 && !matchAny(ms, strings.ToLower(name)) {
 			return nil
 		}
 		info, ierr := d.Info()
@@ -1174,8 +1181,8 @@ func statEntry(r *Rule, e *Endpoint, rel string) (FInfo, bool, error) {
 	if !fi.Mode().IsRegular() {
 		return FInfo{}, false, nil
 	}
-	if !r.FileMode {
-		if ignored(r, fi.Name()) || (len(r.Masks) > 0 && !matchAny(r.Masks, strings.ToLower(fi.Name()))) {
+	if !r.FileMode && !e.IsFile {
+		if ms := r.masksFor(e); ignored(r, fi.Name()) || (len(ms) > 0 && !matchAny(ms, strings.ToLower(fi.Name()))) {
 			return FInfo{}, false, nil
 		}
 	}
@@ -1308,8 +1315,16 @@ func walkNew(r *Rule, ci int, e *Endpoint, c *epCache, rel string, out map[strin
 	return err
 }
 
+// fileKeyFor — ключ единственного файла пути (правило из одиночных файлов или источник резерва).
+func (r *Rule) fileKeyFor(e *Endpoint) string {
+	if r.Mode == "backup" {
+		return r.keyOf(e.File)
+	}
+	return fileKey
+}
+
 func (r *Rule) abs(e *Endpoint, rel string) string {
-	if r.FileMode {
+	if r.FileMode || e.IsFile {
 		return e.FS.Join(e.Dir, e.File)
 	}
 	return e.FS.Join(e.Dir, e.FS.FromRel(rel))
