@@ -181,3 +181,38 @@ func TestExactModeBetweenLinuxPaths(t *testing.T) {
 		t.Fatalf("режим: %s", cfg.Rules[0].caseMode)
 	}
 }
+
+func TestBackupFromLinuxToWindowsAndSFTP(t *testing.T) {
+	sshd := startSSHD(t, "tester", "pw123456")
+	en, cfg, root := sftpEnv(t, sshd, sshd.fp, "[B]\nmode=backup\nscan=0\nwatch=0\nsftp://srv{R}/linux\n{R}/winTarget\nsftp://srv{R}/linuxTarget\n")
+	r := cfg.Rules[0]
+	linux, win, lt := filepath.Join(root, "linux"), filepath.Join(root, "winTarget"), filepath.Join(root, "linuxTarget")
+	wr(t, filepath.Join(linux, "file.ext"), "lower", 5*time.Hour)
+	wr(t, filepath.Join(linux, "File.ext"), "Title", 5*time.Hour)
+	stampTitle := stampOf(t, filepath.Join(linux, "File.ext"))
+	wr(t, filepath.Join(linux, "plain.txt"), "p", 5*time.Hour)
+	if !en.RunOnce() {
+		t.Fatalf("ошибка прохода: %+v", en.Events())
+	}
+	if r.caseMode != "mapped" {
+		t.Fatalf("режим: %s", r.caseMode)
+	}
+	if got := listNames(t, win); !sameNames(got, []string{"file.ext", "File[linux_case].ext", "plain.txt"}) {
+		t.Fatalf("резерв на Windows: %v", got)
+	}
+	if got := listNames(t, lt); !sameNames(got, []string{"file.ext", "File.ext", "plain.txt"}) {
+		t.Fatalf("резерв на Linux хранит настоящие имена: %v", got)
+	}
+	if len(listNames(t, linux)) != 3 {
+		t.Fatalf("источник не должен изменяться: %v", listNames(t, linux))
+	}
+	wr(t, filepath.Join(linux, "File.ext"), "Title-new", 2*time.Hour)
+	en.RunOnce()
+	if rd(t, filepath.Join(lt, "File [ver-"+stampTitle+"].ext")) != "Title" || rd(t, filepath.Join(lt, "File.ext")) != "Title-new" {
+		t.Fatalf("версия в Linux-резерве: %v", listNames(t, lt))
+	}
+	if rd(t, filepath.Join(win, "File[linux_case] [ver-"+stampTitle+"].ext")) != "Title" || rd(t, filepath.Join(win, "File[linux_case].ext")) != "Title-new" {
+		t.Fatalf("версия в Windows-резерве: %v", listNames(t, win))
+	}
+	assertNoFoldDup(t, win)
+}
